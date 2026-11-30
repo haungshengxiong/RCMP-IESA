@@ -8,6 +8,8 @@ import maxp.utils.ShapefileLoader;
 import maxp.datastructure.IndexedMinHeap;
 
 import java.util.ArrayList;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -67,10 +69,7 @@ final class LocalSearch {
                                   int tabuLength, double initialTemperature) {
         MaxPPureAlgorithm.State working = base.copy();
         initializePu(working, threshold, false);
-        // Update only the moved parcel's label while improvements are consecutive; copy all labels after recovering from a worse state.
-        int[] bestLabels = working.labels.clone();
-        int[] currentLabels = working.labels;
-        boolean currentMatchesBest = true;
+        Deque<Integer> rollbackStack = new ArrayDeque<>();
         BoundedTabuSet<MaxPPureAlgorithm.MoveKey> tabu = new BoundedTabuSet<>(tabuLength);
         double currentH = objectiveCost(working);
         double bestH = currentH;
@@ -86,18 +85,16 @@ final class LocalSearch {
                 applyMove(working, move, threshold, false);
                 currentH += move.deltaObjective();
                 addReverseMove(tabu, move);
+                rollbackStack.push(move.parcelId());
+                rollbackStack.push(move.sourceRegion());
                 if (currentH < bestH) {
                     bestH = currentH;
-                    if (currentMatchesBest) bestLabels[move.parcelId()] = move.toRegion();
-                    else System.arraycopy(currentLabels, 0, bestLabels, 0, bestLabels.length);
-                    currentMatchesBest = true;
-                } else {
-                    currentMatchesBest = false;
+                    rollbackStack.clear();
                 }
             }
             temperature *= coolingRate;
         }
-        return buildState(working, bestLabels);
+        return restoreBestState(working, rollbackStack);
     }
 
     // Runs tabu search and stops after a dataset-sized number of non-improving iterations.
@@ -107,7 +104,7 @@ final class LocalSearch {
         BoundedTabuSet<MaxPPureAlgorithm.MoveKey> tabu = new BoundedTabuSet<>(tabuLength);
         double currentH = objectiveCost(working);
         double bestH = currentH;
-        int[] bestLabels = working.labels.clone();
+        Deque<Integer> rollbackStack = new ArrayDeque<>();
         int noImprovementCount = 0;
         initializeMoveIndex(working, tabu);
 
@@ -118,13 +115,15 @@ final class LocalSearch {
 
             applyMove(working, move, threshold, true);
             currentH += move.deltaObjective();
+            rollbackStack.push(move.parcelId());
+            rollbackStack.push(move.sourceRegion());
             MaxPPureAlgorithm.MoveKey reverse = new MaxPPureAlgorithm.MoveKey(
-                    move.parcelId(), move.toRegion(), move.fromRegion());
+                    move.parcelId(), move.targetRegion(), move.sourceRegion());
             MaxPPureAlgorithm.MoveKey expired = tabu.contains(reverse) ? null : addReverseMove(tabu, move);
 
             if (currentH < bestH) {
                 bestH = currentH;
-                System.arraycopy(working.labels, 0, bestLabels, 0, bestLabels.length);
+                rollbackStack.clear();
                 noImprovementCount = 0;
             } else {
                 noImprovementCount++;
@@ -132,20 +131,24 @@ final class LocalSearch {
 
             refreshMoveIndexAfterMove(working, move, tabu, expired);
         }
-        return buildState(working, bestLabels);
+        return restoreBestState(working, rollbackStack);
     }
 
-    // Rebuilds region membership from the supplied parcel labels.
-    private MaxPPureAlgorithm.State buildState(MaxPPureAlgorithm.State working, int[] labels) {
-        MaxPPureAlgorithm.State best = new MaxPPureAlgorithm.State(working.data);
-        for (ParcelNode parcel : working.data.parcels().values()) {
-            int regionId = labels[parcel.id()];
-            Region region = best.regions.get(regionId);
-            if (region == null) best.regions.put(regionId, new Region(regionId, parcel, objectiveMode));
-            else region.add(parcel, best.data.parcels());
-            best.labels[parcel.id()] = regionId;
+    private MaxPPureAlgorithm.State restoreBestState(MaxPPureAlgorithm.State working,
+                                                     Deque<Integer> rollbackStack) {
+        while (!rollbackStack.isEmpty()) {
+            int sourceRegion = rollbackStack.pop();
+            int parcelId = rollbackStack.pop();
+            working.labels[parcelId] = sourceRegion;
         }
-        return best;
+        working.regions.clear();
+        for (ParcelNode parcel : working.data.parcels().values()) {
+            int regionId = working.labels[parcel.id()];
+            Region region = working.regions.get(regionId);
+            if (region == null) working.regions.put(regionId, new Region(regionId, parcel, objectiveMode));
+            else region.add(parcel, working.data.parcels());
+        }
+        return working;
     }
 
     // Samples feasible parcel moves and returns the best admissible candidate.
@@ -168,7 +171,7 @@ final class LocalSearch {
                 MaxPPureAlgorithm.Move move = bestMoveForParcel(state, parcelId);
                 if (move == null) continue;
                 MaxPPureAlgorithm.MoveKey key = new MaxPPureAlgorithm.MoveKey(
-                        move.parcelId(), move.fromRegion(), move.toRegion());
+                        move.parcelId(), move.sourceRegion(), move.targetRegion());
                 if (tabu.contains(key) && currentH + move.deltaObjective() >= bestH - 1e-12) {
                     sampleTargetCount = Math.min(candidateCount, sampleTargetCount + 1);
                     continue;
@@ -196,7 +199,7 @@ final class LocalSearch {
         if (move == null) return;
         globalMoveByParcel.put(move.parcelId(), move);
         MaxPPureAlgorithm.MoveKey key = new MaxPPureAlgorithm.MoveKey(
-                move.parcelId(), move.fromRegion(), move.toRegion());
+                move.parcelId(), move.sourceRegion(), move.targetRegion());
         if (tabu.contains(key)) addToHeap(tabuMoveIndex, move, (byte) 2);
         else addToHeap(globalMoveIndex, move, (byte) 1);
     }
@@ -255,7 +258,7 @@ final class LocalSearch {
                                    BoundedTabuSet<MaxPPureAlgorithm.MoveKey> tabu,
                                    MaxPPureAlgorithm.MoveKey expired) {
         Set<Integer> affectedParcelIds = new LinkedHashSet<>();
-        for (int regionId : new int[]{move.fromRegion(), move.toRegion()}) {
+        for (int regionId : new int[]{move.sourceRegion(), move.targetRegion()}) {
             Region region = state.regions.get(regionId);
             int[] members = region.members();
             for (int i = 1; i <= members[0]; i++) affectedParcelIds.add(members[i]);
@@ -320,17 +323,17 @@ final class LocalSearch {
     void applyMove(MaxPPureAlgorithm.State state, MaxPPureAlgorithm.Move move,
                    double threshold, boolean collectExternalNeighbors) {
         ParcelNode parcel = state.data.nodes[move.parcelId()];
-        Region source = state.regions.get(move.fromRegion());
-        Region target = state.regions.get(move.toRegion());
+        Region source = state.regions.get(move.sourceRegion());
+        Region target = state.regions.get(move.targetRegion());
         // Recompute the committed delta from current membership while preserving the existing TS cache and search rules.
         double removed = objectiveMode == 2
                 ? source.heterogeneityContribution(parcel, state.data.heterogeneity) : 0.0;
         double added = objectiveMode == 2
                 ? target.heterogeneityContribution(parcel, state.data.heterogeneity) : 0.0;
         source.transferTo(target, parcel, removed, added);
-        state.labels[move.parcelId()] = move.toRegion();
+        state.labels[move.parcelId()] = move.targetRegion();
         // No other region membership or boundary eligibility changed; refresh only the source and target regions.
-        refreshPu(state, Set.of(move.fromRegion(), move.toRegion()), threshold, collectExternalNeighbors);
+        refreshPu(state, Set.of(move.sourceRegion(), move.targetRegion()), threshold, collectExternalNeighbors);
     }
 
     // Initializes movable parcel eligibility and optional external-neighbor indexes.
@@ -436,7 +439,7 @@ final class LocalSearch {
     private MaxPPureAlgorithm.MoveKey addReverseMove(BoundedTabuSet<MaxPPureAlgorithm.MoveKey> tabu,
                                                       MaxPPureAlgorithm.Move move) {
         return tabu.add(new MaxPPureAlgorithm.MoveKey(
-                move.parcelId(), move.toRegion(), move.fromRegion()));
+                move.parcelId(), move.targetRegion(), move.sourceRegion()));
     }
 
     // Computes the objective change caused by moving one parcel.

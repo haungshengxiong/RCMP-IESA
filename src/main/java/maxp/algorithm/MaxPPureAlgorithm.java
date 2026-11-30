@@ -18,11 +18,11 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -38,7 +38,7 @@ public final class MaxPPureAlgorithm {
     private final EnclaveAssignment enclaveAssignment;
     private final LocalSearch localSearch;
     static final Comparator<Move> MOVE_ORDER = Comparator.comparingDouble(Move::deltaObjective)
-                    .thenComparingInt(Move::parcelId).thenComparingInt(Move::fromRegion).thenComparingInt(Move::toRegion);
+                    .thenComparingInt(Move::parcelId).thenComparingInt(Move::sourceRegion).thenComparingInt(Move::targetRegion);
 
     // Creates a solver with a new random source.
     public MaxPPureAlgorithm() {
@@ -87,7 +87,7 @@ public final class MaxPPureAlgorithm {
             int regionCount = 0;
             double beforeOptimization = 0.0;
             double afterOptimization = 0.0;
-            double constructionSeconds = 0.0;
+            double constructionSeconds = data.geometryMetricSeconds;
             double localSearchSeconds = 0.0;
             for (ComponentOutcome outcome : outcomes) {
                 regionCount += outcome.after().regions.size();
@@ -96,7 +96,8 @@ public final class MaxPPureAlgorithm {
                 constructionSeconds += outcome.timing().constructionSeconds();
                 localSearchSeconds += outcome.timing().localSearchSeconds();
             }
-            Path labelsCsv = writeLabelsCsv(dataset.shapefile(), data, outcomes);
+            Path labelsCsv = settings.outputPartitionCsv()
+                    ? writeLabelsCsv(dataset.shapefile(), outcomes) : null;
             writeComponentSummaryCsv(dataset.shapefile(), allComponents, outcomes);
             return new Result(regionCount, beforeOptimization, afterOptimization,
                     constructionSeconds, localSearchSeconds, labelsCsv);
@@ -189,34 +190,28 @@ public final class MaxPPureAlgorithm {
         return Math.max(1L, (long) budget);
     }
 
-    // Writes before-and-after region labels and optimization metrics to CSV.
-    private Path writeLabelsCsv(Path shapefile, ShapefileLoader.LoadedData data,
-                                List<ComponentOutcome> outcomes) throws IOException {
+    // Writes parcel labels and regional heterogeneity to CSV.
+    private Path writeLabelsCsv(Path shapefile, List<ComponentOutcome> outcomes) throws IOException {
         Path output = resultFile(shapefile, "_maxp_labels.csv");
-        Map<Integer, String> rows = new HashMap<>();
+        Map<Integer, String> rows = new TreeMap<>();
         int nextRegionId = 1;
         for (ComponentOutcome outcome : outcomes) {
-            Map<Integer, Double> beforeMetrics = regionOptimizationMetrics(outcome.before());
-            Map<Integer, Double> afterMetrics = regionOptimizationMetrics(outcome.after());
-            Set<Integer> localRegionIds = new LinkedHashSet<>(beforeMetrics.keySet());
-            localRegionIds.addAll(afterMetrics.keySet());
-            Map<Integer, Integer> globalRegionIds = new HashMap<>();
-            for (int localRegionId : localRegionIds) globalRegionIds.put(localRegionId, nextRegionId++);
-            for (int localId = 0; localId < outcome.after().labels.length; localId++) {
-                int beforeRegionId = outcome.before().labels[localId];
-                int afterRegionId = outcome.after().labels[localId];
-                String beforeValue = beforeRegionId == 0 ? "" : Double.toString(beforeMetrics.get(beforeRegionId));
-                String afterValue = afterRegionId == 0 ? "" : Double.toString(afterMetrics.get(afterRegionId));
-            rows.put(outcome.data().originalIds[localId],
-                        globalRegionIds.getOrDefault(beforeRegionId, 0) + "," + beforeValue + ","
-                      + globalRegionIds.getOrDefault(afterRegionId, 0) + "," + afterValue);
+            Map<Integer, Double> beforeMetrics = regionHeterogeneity(outcome.before());
+            Map<Integer, Double> afterMetrics = regionHeterogeneity(outcome.after());
+            for (Region region : outcome.after().regions.values()) {
+                int globalRegionId = nextRegionId++;
+                String parcelIds = region.parcelIds().stream()
+                        .map(id -> Integer.toString(outcome.data().originalIds[id]))
+                        .collect(java.util.stream.Collectors.joining(",", "[", "]"));
+                rows.put(globalRegionId, globalRegionId + ",\"" + parcelIds + "\","
+                        + beforeMetrics.get(region.id()) + "," + afterMetrics.get(region.id()));
             }
         }
         try (BufferedWriter writer = Files.newBufferedWriter(output, StandardCharsets.UTF_8)) {
-            writer.write("areaCode,beforeRegionId,beforeOptimization,afterRegionId,afterOptimization");
+            writer.write("regionId,parcelIds,beforeHeterogeneity,afterHeterogeneity");
             writer.newLine();
-            for (int id = 0; id < data.nodes.length; id++) {
-                writer.write(id + "," + rows.getOrDefault(id, "0,,0,"));
+            for (String row : rows.values()) {
+                writer.write(row);
                 writer.newLine();
             }
         }
@@ -265,11 +260,10 @@ public final class MaxPPureAlgorithm {
         return outputDirectory.resolve(base + suffix);
     }
 
-    // Collects the selected optimization metric for each region.
-    private Map<Integer, Double> regionOptimizationMetrics(State state) {
+    private Map<Integer, Double> regionHeterogeneity(State state) {
         Map<Integer, Double> result = new LinkedHashMap<>();
         for (Region region : state.regions.values()) {
-            result.put(region.id(), objectiveModes[1] == 1 ? region.cmi() : region.heterogeneity());
+            result.put(region.id(), region.heterogeneity());
         }
         return result;
     }
@@ -281,25 +275,12 @@ public final class MaxPPureAlgorithm {
         final int[] labels;
         final Map<Integer, Region> regions = new LinkedHashMap<>();
         final Map<Integer, Set<Integer>> externalNeighborsByRegion = new HashMap<>();
-        // The construction phase uses an indexed pool for constant-time random selection and removal of unassigned units.
-        IndexedIntSet unassigned;
         IndexedIntSet pu;
 
         // Creates an empty partition state for the loaded dataset.
         State(ShapefileLoader.LoadedData data) {
             this.data = data;
             labels = new int[data.nodes.length];
-        }
-
-        // Adds every parcel to the unassigned pool.
-        void initializeUnassigned() {
-            unassigned = new IndexedIntSet(labels.length);
-            for (int id = 0; id < labels.length; id++) unassigned.add(id);
-        }
-
-        // Removes a parcel from the unassigned pool.
-        void removeUnassigned(int parcelId) {
-            unassigned.remove(parcelId);
         }
 
         // Adds or removes a parcel from the eligible-move pool.
@@ -321,27 +302,22 @@ public final class MaxPPureAlgorithm {
 
     static final class Move implements IndexedMinHeap.Entry {
         final int parcelId;
-        final int fromRegion;
-        final int toRegion;
+        final int sourceRegion;
+        final int targetRegion;
         final double deltaObjective;
         private int heapIndex = -1;
         byte heapKind;
 
-        // Creates a parcel transfer candidate with its objective change.
-        Move(int parcelId, int fromRegion, int toRegion, double deltaObjective) {
+        Move(int parcelId, int sourceRegion, int targetRegion, double deltaObjective) {
             this.parcelId = parcelId;
-            this.fromRegion = fromRegion;
-            this.toRegion = toRegion;
+            this.sourceRegion = sourceRegion;
+            this.targetRegion = targetRegion;
             this.deltaObjective = deltaObjective;
         }
 
-        // Returns the parcel moved by this candidate.
         int parcelId() { return parcelId; }
-        // Returns the source region of this candidate.
-        int fromRegion() { return fromRegion; }
-        // Returns the destination region of this candidate.
-        int toRegion() { return toRegion; }
-        // Returns the objective change of this candidate.
+        int sourceRegion() { return sourceRegion; }
+        int targetRegion() { return targetRegion; }
         double deltaObjective() { return deltaObjective; }
 
         @Override
@@ -360,24 +336,24 @@ public final class MaxPPureAlgorithm {
         public boolean equals(Object object) {
             if (this == object) return true;
             if (!(object instanceof Move move)) return false;
-            return parcelId == move.parcelId && fromRegion == move.fromRegion
-                    && toRegion == move.toRegion
+            return parcelId == move.parcelId && sourceRegion == move.sourceRegion
+                    && targetRegion == move.targetRegion
                     && Double.compare(deltaObjective, move.deltaObjective) == 0;
         }
 
         @Override
-        // Computes a hash code from the move's identifying values.
         public int hashCode() {
             int result = Integer.hashCode(parcelId);
-            result = 31 * result + Integer.hashCode(fromRegion);
-            result = 31 * result + Integer.hashCode(toRegion);
+            result = 31 * result + Integer.hashCode(sourceRegion);
+            result = 31 * result + Integer.hashCode(targetRegion);
             return 31 * result + Double.hashCode(deltaObjective);
         }
     }
 
     record MoveKey(int parcelId, int fromRegion, int toRegion) {}
 
-    public record RunSettings(DatasetSettings dataset, SearchSettings search) {}
+    public record RunSettings(DatasetSettings dataset, SearchSettings search, boolean outputPartitionCsv) {
+    }
 
     public record DatasetSettings(Path shapefile, String heterogeneityField, String thresholdField, double threshold) {}
 

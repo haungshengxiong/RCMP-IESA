@@ -61,9 +61,11 @@ public final class ShapefileLoader {
             buildRookNeighbors(parcels, geometries);
             if (Main.USE_CDT) buildCdtNeighbors(parcels, geometries);
         }
+        long geometryStart = System.nanoTime();
         computeCmi(parcels, geometries);
+        double geometryMetricSeconds = (System.nanoTime() - geometryStart) / 1_000_000_000.0;
         if (!cacheHit) saveCache(shapefile, parcels, heterogeneityField, thresholdField, adjacencyType);
-        return new LoadedData(parcels, geometries);
+        return new LoadedData(parcels, LoadedData.identityIds(parcels.size()), geometryMetricSeconds);
     }
 
     private static Map<Integer, Geometry> loadFeatures(Path shapefile, Map<Integer, ParcelNode> parcels,
@@ -459,19 +461,16 @@ public final class ShapefileLoader {
         public final int[][] adjacency;
         public final double[] heterogeneity;
         public final int[] originalIds;
+        public final double geometryMetricSeconds;
 
-        public LoadedData(Map<Integer, ParcelNode> parcels) {
-            this(parcels, Map.of());
+        private LoadedData(Map<Integer, ParcelNode> parcels, int[] originalIds) {
+            this(parcels, originalIds, 0.0);
         }
 
-        public LoadedData(Map<Integer, ParcelNode> parcels, Map<Integer, Geometry> geometries) {
-            this(parcels, geometries, identityIds(parcels.size()));
-        }
-
-        private LoadedData(Map<Integer, ParcelNode> parcels, Map<Integer, Geometry> geometries,
-                           int[] originalIds) {
+        private LoadedData(Map<Integer, ParcelNode> parcels, int[] originalIds, double geometryMetricSeconds) {
             this.parcels = parcels;
             this.originalIds = originalIds;
+            this.geometryMetricSeconds = geometryMetricSeconds;
             nodes = new ParcelNode[parcels.size()];
             adjacency = new int[parcels.size()][];
             heterogeneity = new double[parcels.size()];
@@ -504,7 +503,7 @@ public final class ShapefileLoader {
                     if (localNeighborId != null) local.addNeighbor(localNeighborId);
                 }
             }
-            return new LoadedData(localParcels, Map.of(), localOriginalIds);
+            return new LoadedData(localParcels, localOriginalIds);
         }
 
         public Map<Integer, ParcelNode> parcels() {
