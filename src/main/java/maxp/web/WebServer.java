@@ -9,18 +9,11 @@ import org.geotools.api.data.FileDataStoreFinder;
 import org.geotools.api.feature.simple.SimpleFeature;
 import org.geotools.data.shapefile.ShapefileDataStore;
 import org.geotools.data.simple.SimpleFeatureIterator;
-import org.locationtech.jts.geom.Coordinate;
-import org.locationtech.jts.geom.Geometry;
-import org.locationtech.jts.geom.GeometryFactory;
-import org.locationtech.jts.geom.LineString;
-import org.locationtech.jts.geom.MultiLineString;
-import org.locationtech.jts.geom.MultiPolygon;
+import org.locationtech.jts.geom.*;
 import org.locationtech.jts.geom.Polygon;
 import org.locationtech.jts.operation.overlayng.OverlayNGRobust;
 
-import java.awt.FileDialog;
-import java.awt.Frame;
-import java.awt.GraphicsEnvironment;
+import java.awt.*;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetSocketAddress;
@@ -29,11 +22,8 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
+import java.util.*;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.Executors;
 
 /** Serves the local Max-P configuration page and map endpoints. */
@@ -142,7 +132,7 @@ public final class WebServer {
             Main configuration = new Main(
                     shapefile.toString(), thresholdField, heterogeneityField, threshold);
             MaxPPureAlgorithm.Result result = new MaxPPureAlgorithm()
-                    .solveForSa(configuration.runSettings());
+                    .solveForSa(configuration.runSettings(true));
             Map<Integer, Integer> labels = readAfterLabels(result.labelsCsv());
             String map = buildMapPayload(shapefile, heterogeneityField, labels,
                     Files.readString(result.labelsCsv(), StandardCharsets.UTF_8));
@@ -213,14 +203,16 @@ public final class WebServer {
         return body.append("],\"csv\":").append(quote(csv)).append('}').toString();
     }
 
-    /** Reads the after-region label column from the solver CSV. */
+    /** Reads region labels and parcel arrays from the solver CSV. */
     private static Map<Integer, Integer> readAfterLabels(Path labelsCsv) throws IOException {
         Map<Integer, Integer> labels = new HashMap<>();
         List<String> lines = Files.readAllLines(labelsCsv, StandardCharsets.UTF_8);
         for (int index = 1; index < lines.size(); index++) {
-            String[] columns = lines.get(index).split(",", -1);
+            String[] columns = lines.get(index).split(",(?=(?:[^\"]*\"[^\"]*\")*[^\"]*$)", -1);
             if (columns.length < 4 || columns[0].isBlank()) continue;
-            labels.put(Integer.parseInt(columns[0]), columns[3].isBlank() ? 0 : Integer.parseInt(columns[3]));
+            int regionId = Integer.parseInt(columns[0]);
+            String parcelIds = columns[1].replace("\"", "").replace("[", "").replace("]", "");
+            for (String parcelId : parcelIds.split(",")) labels.put(Integer.parseInt(parcelId), regionId);
         }
         return labels;
     }

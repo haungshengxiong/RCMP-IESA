@@ -30,7 +30,6 @@ final class LocalSearch {
             new IndexedMinHeap<>(MaxPPureAlgorithm.MOVE_ORDER);
     private final Map<Integer, MaxPPureAlgorithm.Move> globalMoveByParcel = new HashMap<>();
     private ShapefileLoader.LoadedData indexedData;
-    private int[][] adjacency;
     private int[] discovery, low, parent, dfsStack, nextNeighbor;
     private boolean[] articulation, boundary;
 
@@ -44,7 +43,7 @@ final class LocalSearch {
     double determineInitialTemperature(MaxPPureAlgorithm.State base, double threshold,
                                        long budget, int tabuLength) {
         MaxPPureAlgorithm.State calibration = base.copy();
-        initializePu(calibration, threshold, false);
+        initializePu(calibration, threshold);
         BoundedTabuSet<MaxPPureAlgorithm.MoveKey> tabu = new BoundedTabuSet<>(tabuLength);
         List<Double> deterioration = new ArrayList<>();
         int limit = (int) Math.min(calibration.pu.size(), budget);
@@ -54,7 +53,7 @@ final class LocalSearch {
             MaxPPureAlgorithm.Move move = selectMove(calibration, tabu, currentH, bestH);
             if (move == null) break;
             if (move.deltaObjective() > 0.0) deterioration.add(move.deltaObjective());
-            applyMove(calibration, move, threshold, false);
+            applyMove(calibration, move, threshold);
             currentH += move.deltaObjective();
             bestH = Math.min(bestH, currentH);
             addReverseMove(tabu, move);
@@ -68,7 +67,7 @@ final class LocalSearch {
     MaxPPureAlgorithm.State runSa(MaxPPureAlgorithm.State base, double threshold, long budget,
                                   int tabuLength, double initialTemperature) {
         MaxPPureAlgorithm.State working = base.copy();
-        initializePu(working, threshold, false);
+        initializePu(working, threshold);
         Deque<Integer> rollbackStack = new ArrayDeque<>();
         BoundedTabuSet<MaxPPureAlgorithm.MoveKey> tabu = new BoundedTabuSet<>(tabuLength);
         double currentH = objectiveCost(working);
@@ -82,7 +81,7 @@ final class LocalSearch {
             boolean accept = move.deltaObjective() <= 0.0
                     || random.nextDouble() < Math.exp(-move.deltaObjective() / Math.max(temperature, 1e-12));
             if (accept) {
-                applyMove(working, move, threshold, false);
+                applyMove(working, move, threshold);
                 currentH += move.deltaObjective();
                 addReverseMove(tabu, move);
                 rollbackStack.push(move.parcelId());
@@ -100,7 +99,7 @@ final class LocalSearch {
     // Runs tabu search and stops after a dataset-sized number of non-improving iterations.
     MaxPPureAlgorithm.State runTs(MaxPPureAlgorithm.State base, double threshold, long budget, int tabuLength) {
         MaxPPureAlgorithm.State working = base.copy();
-        initializePu(working, threshold, true);
+        initializePu(working, threshold);
         BoundedTabuSet<MaxPPureAlgorithm.MoveKey> tabu = new BoundedTabuSet<>(tabuLength);
         double currentH = objectiveCost(working);
         double bestH = currentH;
@@ -113,7 +112,7 @@ final class LocalSearch {
             MaxPPureAlgorithm.Move move = selectGlobalBestMove(working, currentH, bestH);
             if (move == null) break;
 
-            applyMove(working, move, threshold, true);
+            applyMove(working, move, threshold);
             currentH += move.deltaObjective();
             rollbackStack.push(move.parcelId());
             rollbackStack.push(move.sourceRegion());
@@ -261,9 +260,15 @@ final class LocalSearch {
         for (int regionId : new int[]{move.sourceRegion(), move.targetRegion()}) {
             Region region = state.regions.get(regionId);
             int[] members = region.members();
-            for (int i = 1; i <= members[0]; i++) affectedParcelIds.add(members[i]);
-            for (int neighborId : state.externalNeighborsByRegion.getOrDefault(regionId, Set.of()))
-                if (state.pu.contains(neighborId)) affectedParcelIds.add(neighborId);
+            for (int i = 1; i <= members[0]; i++) {
+                int parcelId = members[i];
+                affectedParcelIds.add(parcelId);
+                for (int neighborId : state.data.adjacency[parcelId]) {
+                    if (state.labels[neighborId] != regionId && state.pu.contains(neighborId)) {
+                        affectedParcelIds.add(neighborId);
+                    }
+                }
+            }
         }
         if (expired != null) affectedParcelIds.add(expired.parcelId());
         for (int parcelId : affectedParcelIds) {
@@ -321,7 +326,7 @@ final class LocalSearch {
 
     // Applies a parcel transfer and refreshes eligibility in the affected regions.
     void applyMove(MaxPPureAlgorithm.State state, MaxPPureAlgorithm.Move move,
-                   double threshold, boolean collectExternalNeighbors) {
+                   double threshold) {
         ParcelNode parcel = state.data.nodes[move.parcelId()];
         Region source = state.regions.get(move.sourceRegion());
         Region target = state.regions.get(move.targetRegion());
@@ -333,15 +338,14 @@ final class LocalSearch {
         source.transferTo(target, parcel, removed, added);
         state.labels[move.parcelId()] = move.targetRegion();
         // No other region membership or boundary eligibility changed; refresh only the source and target regions.
-        refreshPu(state, Set.of(move.sourceRegion(), move.targetRegion()), threshold, collectExternalNeighbors);
+        refreshPu(state, Set.of(move.sourceRegion(), move.targetRegion()), threshold);
     }
 
-    // Initializes movable parcel eligibility and optional external-neighbor indexes.
-    void initializePu(MaxPPureAlgorithm.State state, double threshold, boolean collectExternalNeighbors) {
+    // Initializes movable parcel eligibility.
+    void initializePu(MaxPPureAlgorithm.State state, double threshold) {
         if (indexedData != state.data) {
             indexedData = state.data;
             int size = state.data.nodes.length;
-            adjacency = state.data.adjacency;
             discovery = new int[size];
             low = new int[size];
             parent = new int[size];
@@ -351,31 +355,26 @@ final class LocalSearch {
             boundary = new boolean[size];
         }
         state.pu = new IndexedIntSet(state.data.parcels().size());
-        state.externalNeighborsByRegion.clear();
         for (Region region : state.regions.values())
-            refreshRegionPu(state, region, threshold, collectExternalNeighbors);
+            refreshRegionPu(state, region, threshold);
     }
 
     // Recomputes movable parcel eligibility for affected regions.
     private void refreshPu(MaxPPureAlgorithm.State state, Set<Integer> affected,
-                           double threshold, boolean collectExternalNeighbors) {
+                           double threshold) {
         for (Integer regionId : affected) {
             Region region = state.regions.get(regionId);
             int[] members = region.members();
             for (int i = 1; i <= members[0]; i++) state.setPu(members[i], false);
-            refreshRegionPu(state, region, threshold, collectExternalNeighbors);
+            refreshRegionPu(state, region, threshold);
         }
     }
 
     // Recomputes boundary and articulation status for one region.
-    private void refreshRegionPu(MaxPPureAlgorithm.State state, Region region, double threshold,
-                                 boolean collectExternalNeighbors) {
-        Set<Integer> externalNeighbors = collectExternalNeighbors ? new LinkedHashSet<>() : null;
-        if (collectExternalNeighbors) state.externalNeighborsByRegion.put(region.id(), externalNeighbors);
-        else state.externalNeighborsByRegion.remove(region.id());
+    private void refreshRegionPu(MaxPPureAlgorithm.State state, Region region, double threshold) {
         if (region.parcelIds().size() <= 1) return;
         int[] members = region.members();
-        analyzeRegion(members, region.id(), state.labels, externalNeighbors);
+        analyzeRegion(members, region.id(), state.labels, state.data.adjacency);
         for (int i = 1; i <= members[0]; i++) {
             int parcelId = members[i];
             ParcelNode parcel = state.data.nodes[parcelId];
@@ -384,8 +383,8 @@ final class LocalSearch {
         }
     }
 
-    // Finds articulation points, boundary parcels, and optional external neighbors.
-    private void analyzeRegion(int[] members, int regionId, int[] labels, Set<Integer> externalNeighbors) {
+    // Finds articulation points and boundary parcels.
+    private void analyzeRegion(int[] members, int regionId, int[] labels, int[][] adjacency) {
         for (int i = 1; i <= members[0]; i++) {
             int id = members[i];
             discovery[id] = -1;
@@ -409,7 +408,6 @@ final class LocalSearch {
                     if (discovery[next] == 0) {
                         if (labels[next] > 0 && labels[next] != regionId) {
                             boundary[current] = true;
-                            if (externalNeighbors != null) externalNeighbors.add(next);
                         }
                         continue;
                     }

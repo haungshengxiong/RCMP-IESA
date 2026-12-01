@@ -17,16 +17,10 @@ import java.util.function.Consumer;
 final class RegionGrowing {
     private final Random random;
     private final int objectiveMode;
-    private ParcelNode[] nodes;
-    private int[][] adjacency;
-    private double[] values;
     private int[] labels;
     private int[] unassigned;
     private int[] positions;
     private int unassignedCount;
-    private int[] regionUnits = new int[16];
-    private LinkedHashSet<Integer> regionNeighbors = new LinkedHashSet<>();
-    private final List<LinkedHashSet<Integer>> frontierQueues = new ArrayList<>();
 
     RegionGrowing(Random random, int objectiveMode) {
         this.random = random;
@@ -36,27 +30,24 @@ final class RegionGrowing {
     /** Reuses arrays during construction and restores State only for maximum-P candidates. */
     List<MaxPPureAlgorithm.State> construct(ShapefileLoader.LoadedData data, double threshold,
                                             int iterations, Consumer<MaxPPureAlgorithm.State> afterGrowth) {
-        nodes = data.nodes;
-        adjacency = data.adjacency;
-        values = data.heterogeneity;
-        labels = new int[nodes.length];
-        unassigned = new int[nodes.length];
-        positions = new int[nodes.length];
+        labels = new int[data.nodes.length];
+        unassigned = new int[data.nodes.length];
+        positions = new int[data.nodes.length];
+        List<LinkedHashSet<Integer>> frontierQueues = new ArrayList<>();
         List<int[]> bestLabels = new ArrayList<>();
         int bestP = 0;
 
         for (int iteration = 0; iteration < iterations; iteration++) {
-            reset();
+            reset(frontierQueues);
             int nextRegionId = 1;
             while (unassignedCount > 0) {
-                int seed = nextQueueSeed();
+                int seed = nextQueueSeed(frontierQueues);
                 if (seed < 0) seed = unassigned[random.nextInt(unassignedCount)];
-                if (growRegion(seed, nextRegionId, threshold)) {
+                LinkedHashSet<Integer> regionNeighbors = growRegion(
+                        seed, nextRegionId, threshold, data);
+                if (regionNeighbors != null) {
                     frontierQueues.add(regionNeighbors);
-                    regionNeighbors = new LinkedHashSet<>();
                     nextRegionId++;
-                } else {
-                    regionNeighbors.clear();
                 }
             }
             int regionCount = nextRegionId - 1;
@@ -77,45 +68,46 @@ final class RegionGrowing {
         return result;
     }
 
-    private void reset() {
+    private void reset(List<LinkedHashSet<Integer>> frontierQueues) {
         Arrays.fill(labels, 0);
-        for (int i = 0; i < nodes.length; i++) {
+        for (int i = 0; i < labels.length; i++) {
             unassigned[i] = i;
             positions[i] = i;
         }
-        unassignedCount = nodes.length;
+        unassignedCount = labels.length;
         frontierQueues.clear();
-        regionNeighbors.clear();
     }
 
-    private boolean growRegion(int seedId, int regionId, double threshold) {
+    private LinkedHashSet<Integer> growRegion(int seedId, int regionId, double threshold,
+                                               ShapefileLoader.LoadedData data) {
+        int[] regionUnits = new int[16];
+        LinkedHashSet<Integer> regionNeighbors = new LinkedHashSet<>();
         regionUnits[0] = 1;
         regionUnits[1] = seedId;
-        regionNeighbors.clear();
         labels[seedId] = regionId;
         removeUnassigned(seedId);
-        addUnassignedNeighbors(seedId);
+        addUnassignedNeighbors(seedId, regionNeighbors, data.adjacency);
 
-        ParcelNode seed = nodes[seedId];
+        ParcelNode seed = data.nodes[seedId];
         double sum = seed.thresholdValue();
         double area = seed.area();
         double centroidX = seed.centroidX();
         double centroidY = seed.centroidY();
         double inertia = seed.inertiaG();
         while (sum < threshold) {
-            int selected = selectGrowthTopOne(area, centroidX, centroidY, inertia);
+            int selected = selectGrowthTopOne(area, centroidX, centroidY, inertia,
+                    regionNeighbors, regionUnits, data);
             if (selected < 0) {
                 for (int i = 1; i <= regionUnits[0]; i++) labels[regionUnits[i]] = 0;
-                return false;
+                return null;
             }
-            ParcelNode parcel = nodes[selected];
+            ParcelNode parcel = data.nodes[selected];
             regionNeighbors.remove(selected);
             removeUnassigned(selected);
             labels[selected] = regionId;
             sum += parcel.thresholdValue();
-            if (++regionUnits[0] == regionUnits.length) {
+            if (++regionUnits[0] == regionUnits.length)
                 regionUnits = Arrays.copyOf(regionUnits, regionUnits.length * 2);
-            }
             regionUnits[regionUnits[0]] = selected;
             if (objectiveMode == 1) {
                 double nextArea = area + parcel.area();
@@ -131,25 +123,27 @@ final class RegionGrowing {
                 centroidX = nextX;
                 centroidY = nextY;
             }
-            addUnassignedNeighbors(selected);
+            addUnassignedNeighbors(selected, regionNeighbors, data.adjacency);
         }
-        return true;
+        return regionNeighbors;
     }
 
-    private int selectGrowthTopOne(double area, double centroidX, double centroidY, double inertia) {
+    private int selectGrowthTopOne(double area, double centroidX, double centroidY, double inertia,
+                                   LinkedHashSet<Integer> regionNeighbors, int[] regionUnits,
+                                   ShapefileLoader.LoadedData data) {
         RandomBestInt best = new RandomBestInt(objectiveMode == 1);
         for (int candidateId : regionNeighbors) {
             if (labels[candidateId] != 0) continue;
-            ParcelNode candidate = nodes[candidateId];
+            ParcelNode candidate = data.nodes[candidateId];
             double score = objectiveMode == 1
                     ? cmiAfterAdd(area, centroidX, centroidY, inertia, candidate)
-                    : heterogeneityDelta(candidate.heterogeneity());
+                    : heterogeneityDelta(candidate.heterogeneity(), regionUnits, data.heterogeneity);
             if (Double.isFinite(score)) best.consider(candidateId, score);
         }
         return best.choose(random);
     }
 
-    private double heterogeneityDelta(double value) {
+    private double heterogeneityDelta(double value, int[] regionUnits, double[] values) {
         double result = 0.0;
         for (int i = 1; i <= regionUnits[0]; i++) result += Math.abs(value - values[regionUnits[i]]);
         return result;
@@ -169,7 +163,7 @@ final class RegionGrowing {
         return denominator <= 0.0 ? 0.0 : nextArea * nextArea / denominator;
     }
 
-    private int nextQueueSeed() {
+    private int nextQueueSeed(List<LinkedHashSet<Integer>> frontierQueues) {
         while (!frontierQueues.isEmpty()) {
             int index = random.nextInt(frontierQueues.size());
             LinkedHashSet<Integer> queue = frontierQueues.get(index);
@@ -196,7 +190,8 @@ final class RegionGrowing {
         positions[parcelId] = -1;
     }
 
-    private void addUnassignedNeighbors(int parcelId) {
+    private void addUnassignedNeighbors(int parcelId, LinkedHashSet<Integer> regionNeighbors,
+                                        int[][] adjacency) {
         for (int neighborId : adjacency[parcelId]) {
             if (labels[neighborId] == 0 && positions[neighborId] >= 0) regionNeighbors.add(neighborId);
         }

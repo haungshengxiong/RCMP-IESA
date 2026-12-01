@@ -21,7 +21,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -274,7 +273,6 @@ public final class MaxPPureAlgorithm {
         // Labels belong to the current partition, regions maintain their own members, and loaded data holds shared state.
         final int[] labels;
         final Map<Integer, Region> regions = new LinkedHashMap<>();
-        final Map<Integer, Set<Integer>> externalNeighborsByRegion = new HashMap<>();
         IndexedIntSet pu;
 
         // Creates an empty partition state for the loaded dataset.
