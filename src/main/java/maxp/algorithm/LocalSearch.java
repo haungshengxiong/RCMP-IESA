@@ -64,11 +64,12 @@ final class LocalSearch {
     }
 
     // Runs simulated annealing and returns the best state encountered.
-    MaxPPureAlgorithm.State runSa(MaxPPureAlgorithm.State base, double threshold, long budget,
-                                  int tabuLength, double initialTemperature) {
+    SearchResult runSa(MaxPPureAlgorithm.State base, double threshold, long budget,
+                                  int tabuLength, double initialTemperature, boolean recordBestState) {
         MaxPPureAlgorithm.State working = base.copy();
         initializePu(working, threshold);
-        Deque<Integer> rollbackStack = new ArrayDeque<>();
+        Deque<Integer> rollbackStack = recordBestState ? new ArrayDeque<>() : null;
+        Set<Integer> recordedParcelIds = recordBestState ? new HashSet<>() : null;
         BoundedTabuSet<MaxPPureAlgorithm.MoveKey> tabu = new BoundedTabuSet<>(tabuLength);
         double currentH = objectiveCost(working);
         double bestH = currentH;
@@ -84,45 +85,57 @@ final class LocalSearch {
                 applyMove(working, move, threshold);
                 currentH += move.deltaObjective();
                 addReverseMove(tabu, move);
-                rollbackStack.push(move.parcelId());
-                rollbackStack.push(move.sourceRegion());
+                if (recordBestState && recordedParcelIds.add(move.parcelId())) {
+                    rollbackStack.push(move.parcelId());
+                    rollbackStack.push(move.sourceRegion());
+                }
                 if (currentH < bestH) {
                     bestH = currentH;
-                    rollbackStack.clear();
+                    if (recordBestState) {
+                        rollbackStack.clear();
+                        recordedParcelIds.clear();
+                    }
                 }
             }
             temperature *= coolingRate;
         }
-        return restoreBestState(working, rollbackStack);
+        return new SearchResult(recordBestState ? restoreBestState(working, rollbackStack) : null, bestH);
     }
 
     // Runs tabu search and stops after a dataset-sized number of non-improving iterations.
-    MaxPPureAlgorithm.State runTs(MaxPPureAlgorithm.State base, double threshold, long budget, int tabuLength) {
+    SearchResult runTs(MaxPPureAlgorithm.State base, double threshold, long budget, int tabuLength, boolean recordBestState) {
         MaxPPureAlgorithm.State working = base.copy();
         initializePu(working, threshold);
         BoundedTabuSet<MaxPPureAlgorithm.MoveKey> tabu = new BoundedTabuSet<>(tabuLength);
         double currentH = objectiveCost(working);
         double bestH = currentH;
-        Deque<Integer> rollbackStack = new ArrayDeque<>();
+        Deque<Integer> rollbackStack = recordBestState ? new ArrayDeque<>() : null;
+        Set<Integer> recordedParcelIds = recordBestState ? new HashSet<>() : null;
         int noImprovementCount = 0;
         initializeMoveIndex(working, tabu);
 
+        // 禁用连续未改进早停，仅在达到预算或没有可选移动时结束。
         for (long evaluation = 0;
-             evaluation < budget && noImprovementCount < working.labels.length; evaluation++) {
+             evaluation < budget /* && noImprovementCount < working.labels.length */; evaluation++) {
             MaxPPureAlgorithm.Move move = selectGlobalBestMove(working, currentH, bestH);
             if (move == null) break;
 
             applyMove(working, move, threshold);
             currentH += move.deltaObjective();
-            rollbackStack.push(move.parcelId());
-            rollbackStack.push(move.sourceRegion());
+            if (recordBestState && recordedParcelIds.add(move.parcelId())) {
+                    rollbackStack.push(move.parcelId());
+                    rollbackStack.push(move.sourceRegion());
+                }
             MaxPPureAlgorithm.MoveKey reverse = new MaxPPureAlgorithm.MoveKey(
                     move.parcelId(), move.targetRegion(), move.sourceRegion());
             MaxPPureAlgorithm.MoveKey expired = tabu.contains(reverse) ? null : addReverseMove(tabu, move);
 
             if (currentH < bestH) {
                 bestH = currentH;
-                rollbackStack.clear();
+                if (recordBestState) {
+                    rollbackStack.clear();
+                    recordedParcelIds.clear();
+                }
                 noImprovementCount = 0;
             } else {
                 noImprovementCount++;
@@ -130,7 +143,7 @@ final class LocalSearch {
 
             refreshMoveIndexAfterMove(working, move, tabu, expired);
         }
-        return restoreBestState(working, rollbackStack);
+        return new SearchResult(recordBestState ? restoreBestState(working, rollbackStack) : null, bestH);
     }
 
     private MaxPPureAlgorithm.State restoreBestState(MaxPPureAlgorithm.State working,
@@ -149,6 +162,8 @@ final class LocalSearch {
         }
         return working;
     }
+
+    record SearchResult(MaxPPureAlgorithm.State state, double objectiveCost) {}
 
     // Samples feasible parcel moves and returns the best admissible candidate.
     MaxPPureAlgorithm.Move selectMove(MaxPPureAlgorithm.State state,

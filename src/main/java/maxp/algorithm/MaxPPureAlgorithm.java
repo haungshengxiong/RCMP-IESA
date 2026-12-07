@@ -89,9 +89,9 @@ public final class MaxPPureAlgorithm {
             double constructionSeconds = data.geometryMetricSeconds;
             double localSearchSeconds = 0.0;
             for (ComponentOutcome outcome : outcomes) {
-                regionCount += outcome.after().regions.size();
-                beforeOptimization += totalOptimizationMetric(outcome.before());
-                afterOptimization += totalOptimizationMetric(outcome.after());
+                regionCount += outcome.regionCount();
+                beforeOptimization += outcome.beforeOptimization();
+                afterOptimization += outcome.afterOptimization();
                 constructionSeconds += outcome.timing().constructionSeconds();
                 localSearchSeconds += outcome.timing().localSearchSeconds();
             }
@@ -147,26 +147,34 @@ public final class MaxPPureAlgorithm {
         long searchStart = System.nanoTime();
         State best = null;
         State bestBeforeSearch = null;
+        double bestBeforeOptimization = 0.0;
+        double bestAfterOptimization = 0.0;
         double bestObjective = Double.POSITIVE_INFINITY;
+        boolean recordBestState = settings.outputPartitionCsv();
         for (State candidate : candidates) {
-            State searched;
+            LocalSearch.SearchResult searchResult;
             if (tabuSearch) {
-                searched = localSearch.runTs(candidate, dataset.threshold(), evaluationBudget, search.tabuLength());
+                searchResult = localSearch.runTs(candidate, dataset.threshold(), evaluationBudget,
+                        search.tabuLength(), recordBestState);
             } else {
                 double temperature = localSearch.determineInitialTemperature(
                         candidate, dataset.threshold(), evaluationBudget, search.tabuLength());
-                searched = localSearch.runSa(
-                        candidate, dataset.threshold(), evaluationBudget, search.tabuLength(), temperature);
+                searchResult = localSearch.runSa(candidate, dataset.threshold(), evaluationBudget,
+                        search.tabuLength(), temperature, recordBestState);
             }
-            double objective = objectiveCost(searched);
-            if (best == null || objective < bestObjective) {
-                best = searched;
-                bestBeforeSearch = candidate.copy();
+            double objective = searchResult.objectiveCost();
+            if (objective < bestObjective) {
+                best = searchResult.state();
+                bestBeforeSearch = recordBestState ? candidate.copy() : null;
+                bestBeforeOptimization = totalOptimizationMetric(candidate);
+                bestAfterOptimization = objectiveModes[1] == 1 ? -objective : objective;
                 bestObjective = objective;
             }
         }
         double localSearchSeconds = (System.nanoTime() - searchStart) / 1_000_000_000.0;
-        return new ComponentOutcome(component, data, bestBeforeSearch, best, new ComponentTiming(constructionSeconds, localSearchSeconds));
+        return new ComponentOutcome(component, data, bestBeforeSearch, best,
+                new ComponentTiming(constructionSeconds, localSearchSeconds), bestBeforeOptimization,
+                bestAfterOptimization, candidates.get(0).regions.size());
     }
 
     // Sums the selected optimization metric across all regions.
@@ -235,12 +243,12 @@ public final class MaxPPureAlgorithm {
                     writer.write(component.componentId() + "," + component.thresholdSum()
                             + ",false,0,0.0,0.0,,,");
                 } else {
-                    double before = totalOptimizationMetric(outcome.before());
-                    double after = totalOptimizationMetric(outcome.after());
+                    double before = outcome.beforeOptimization();
+                    double after = outcome.afterOptimization();
                     double improvement = before == 0.0 ? 0.0
                             : (objectiveModes[1] == 1 ? after - before : before - after) / before * 100.0;
                     writer.write(component.componentId() + "," + component.thresholdSum() + ",true,"
-                            + outcome.after().regions.size() + ","
+                            + outcome.regionCount() + ","
                             + outcome.timing().constructionSeconds() + ","
                             + outcome.timing().localSearchSeconds() + "," + before + "," + after + "," + improvement);
                 }
@@ -363,7 +371,8 @@ public final class MaxPPureAlgorithm {
                                        List<Component> allComponents, List<Component> validComponents) {}
 
     private record ComponentOutcome(Component component, ShapefileLoader.LoadedData data,
-                                    State before, State after, ComponentTiming timing) {}
+                                    State before, State after, ComponentTiming timing,
+                                    double beforeOptimization, double afterOptimization, int regionCount) {}
 
     public record Result(int regionCount, double beforeOptimization, double afterOptimization,
                          double constructionSeconds, double localSearchSeconds, Path labelsCsv) {}
