@@ -114,7 +114,6 @@ final class LocalSearch {
         int noImprovementCount = 0;
         initializeMoveIndex(working, tabu);
 
-        // 禁用连续未改进早停，仅在达到预算或没有可选移动时结束。
         for (long evaluation = 0;
              evaluation < budget /* && noImprovementCount < working.labels.length */; evaluation++) {
             MaxPPureAlgorithm.Move move = selectGlobalBestMove(working, currentH, bestH);
